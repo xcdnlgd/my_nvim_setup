@@ -5,7 +5,7 @@ local autocmds = {
       event = "TextYankPost",
       desc = "Highlight yanked text",
       pattern = "*",
-      callback = function() (vim.hl or vim.highlight).on_yank() end,
+      callback = function() vim.hl.hl_op() end,
     },
   },
   restore_cursor = {

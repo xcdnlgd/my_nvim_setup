@@ -153,36 +153,8 @@ return {
       return pane
     end
 
-    -- 修复：opencode v2 的 SSE 心跳是 15s，而插件超时只有 11s，
-    -- 导致订阅每 11s 就断开，permission.replied 收不到、编辑 diff 不自动关闭。
-    -- 这里把插件的超时常量调大到 30s（只改运行时，不动插件文件）。
-    do
-      local function patch_upvalue(fn, name, value)
-        local i = 1
-        while true do
-          local n, v = debug.getupvalue(fn, i)
-          if not n then
-            break
-          end
-          if n == name then
-            debug.setupvalue(fn, i, value)
-            return true
-          end
-          if type(v) == "function" and patch_upvalue(v, name, value) then
-            return true
-          end
-          i = i + 1
-        end
-        return false
-      end
-      if not patch_upvalue(require("opencode.server").connect, "OPENCODE_HEARTBEAT_INTERVAL_MS", 30000) then
-        vim.notify(
-          "opencode.nvim: heartbeat patch did not apply (OPENCODE_HEARTBEAT_INTERVAL_MS renamed?), SSE may disconnect after 11s",
-          vim.log.levels.WARN,
-          { title = "opencode" }
-        )
-      end
-    end
+    -- 注意：上游 opencode.nvim 现在自带 15s 心跳 + 20s 超时（server/init.lua 的
+    -- HEARTBEAT_DEADLINE_MS），不再需要本地 patch 超时常量。
 
     vim.g.opencode_opts = {
       events = {
