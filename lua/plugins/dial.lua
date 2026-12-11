@@ -59,6 +59,7 @@ return {
         augend.date.alias["%Y/%m/%d"], -- date (2022/02/19, etc.)
         augend.constant.alias.alpha, -- a, b, c, etc.
         augend.constant.alias.Alpha, -- A, B, C, etc.
+        augend.constant.alias.bool,
         augend.constant.new {
           elements = {
             "january",
