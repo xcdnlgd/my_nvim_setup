@@ -105,6 +105,7 @@ return {
   "nickjvandyke/opencode.nvim",
   -- OpenCode v2 support lives on `main` (no stable release yet).
   branch = "main",
+  enabled = false,
   config = function()
     -- 是否在 nvim 内显示 edit diff；false 则 edit 请求交给 TUI
     local enable_diff = true
