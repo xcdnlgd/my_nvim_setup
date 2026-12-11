@@ -1,11 +1,11 @@
 require('vim._core.ui2').enable()
-
 require("option")
 require("keymap")
-require("multicursor")
+
+require("lazy_setup")
 require("autocmds")
 require("custcmds")
-require("lazy_setup")
+require("multicursor")
 
 -- NOTE: replaced by vim.opt.exrc = true
 -- create .nvim.lua in your project root folder

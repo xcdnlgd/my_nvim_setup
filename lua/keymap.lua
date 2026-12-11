@@ -92,9 +92,10 @@ vim.keymap.set("n", "X", '"_X', { desc = "Delete backward" })
 vim.keymap.set("v", "p", 'P', { desc = "Put" })
 vim.keymap.set("v", "P", 'p', { desc = "Put" })
 
+-- buggy with 0.13.0 mcursor, disabled
 -- preserve cursor position
 -- TODO: see if I really want this
-vim.keymap.set("v", "y", 'ygv<esc>', { desc = "Yank" })
+-- vim.keymap.set("v", "y", 'ygv<esc>', { desc = "Yank" })
 
 -- move line up and down, can move past fisrt line and last line
 vim.keymap.set("n", "<M-k>", function()

@@ -16,6 +16,7 @@ end
 return {
   "brenton-leighton/multiple-cursors.nvim",
   version = "*",
+  enabled = false,
   opts = {
     pre_hook = function()
       vim.g.minipairs_disable = true

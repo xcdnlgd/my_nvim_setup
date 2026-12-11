@@ -38,7 +38,18 @@ return {
   {
     'echasnovski/mini.cursorword',
     version = false,
-    opts = {}
+    opts = function(_, _)
+      vim.api.nvim_set_hl(0, "MiniCursorword", {
+        underline = true,
+        fg = "NONE",
+        bg = "NONE",
+      })
+      vim.api.nvim_set_hl(0, "MiniCursorwordCurrent", {
+        underline = true,
+        fg = "NONE",
+        bg = "NONE",
+      })
+    end
   },
   {
     "echasnovski/mini.pairs",
