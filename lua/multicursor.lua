@@ -9,7 +9,7 @@ local undo_ns = vim.api.nvim_create_namespace("nvim.multicursor.undo")
 vim.api.nvim_set_hl(0, "MCursor", { link = "Cursor" })
 
 -- 每个 buffer 的添加方向：1 = 向下，2 = 向上，nil = 未知。
--- 用于复刻旧插件 remove_in_opposite_direction 的行为：
+-- 用于实现 <M-C-j>/<M-C-k> 的反方向删除行为：
 -- 向下加过光标后，再按向上会移动并删除光标，而不是继续添加。
 ---@type table<integer, integer>
 local direction = {}
@@ -56,33 +56,84 @@ local function first_cursor_pos(buf)
   return nil
 end
 
+-- 第一个光标被编辑删掉时，退回现存最早的光标。
+---@param buf integer
+---@return { [1]: integer, [2]: integer }|nil
+local function current_first_cursor(buf)
+  local pos = first_cursor_pos(buf)
+  if pos then
+    return pos
+  end
+
+  local marks = vim.api.nvim_buf_get_extmarks(buf, mc_ns, 0, -1, {})
+  if #marks == 0 then
+    return nil
+  end
+  table.sort(marks, function(x, y)
+    return x[1] < y[1]
+  end)
+  vim.b[buf].mc_first_cursor_id = marks[1][1]
+  return { marks[1][2], marks[1][3] }
+end
+
+-- 开始一个新的多光标会话：清理上一次的状态，并在第一个光标的位置
+-- 放一个左重力 live anchor。
+local function begin_session(buf, row, col)
+  direction[buf] = nil
+
+  local b = vim.b[buf]
+  if b.mc_undo_anchor then
+    vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_undo_anchor)
+  end
+  if b.mc_live_anchor then
+    vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_live_anchor)
+  end
+  if b.mc_origin_anchor then
+    vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_origin_anchor)
+  end
+  b.mc_undo_anchor = nil
+  b.mc_live_anchor = nil
+  b.mc_origin_anchor = nil
+  b.mc_origin_id = nil
+  b.mc_first_cursor_id = nil
+
+  -- 每次发生改动时，live anchor 会被提升为 undo anchor，
+  -- 用于 Esc 退出多光标后定位 u。
+  b.mc_live_anchor = vim.api.nvim_buf_set_extmark(buf, undo_ns, row, col, {
+    right_gravity = false,
+  })
+
+  -- 记录本次会话第一个光标的位置。即使它后续被编辑删除，
+  -- Esc 仍然应该回到这里。
+  b.mc_origin_anchor = vim.api.nvim_buf_set_extmark(buf, undo_ns, row, col, {})
+end
+
+-- 添加一个多光标；如果是新会话，顺便记录第一个光标和 undo 跟踪点。
+local function add_cursor_at(row, col)
+  local buf = vim.api.nvim_get_current_buf()
+  local new_session = not has_multicursor()
+  if new_session then
+    begin_session(buf, row, col)
+  end
+
+  local id = vim.api.nvim_buf_set_extmark(buf, mc_ns, row, col, {})
+  if new_session then
+    vim.b[buf].mc_first_cursor_id = id
+    vim.b[buf].mc_origin_id = id
+  end
+  return id
+end
+
 -- 添加光标并移动，向下为 down=true。
+-- 同方向是添加；反方向是移动并删除。
 local function add_cursor_and_move(down, count)
   local buf = vim.api.nvim_get_current_buf()
   local dir = down and 1 or 2
   local new_session = not has_multicursor()
 
   if new_session then
-    direction[buf] = nil
-
-    -- 清掉上一次会话残留的 extmark。
-    local b = vim.b[buf]
-    if b.mc_undo_anchor then
-      vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_undo_anchor)
-    end
-    if b.mc_live_anchor then
-      vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_live_anchor)
-    end
-    b.mc_undo_anchor = nil
-    b.mc_live_anchor = nil
-    b.mc_first_cursor_id = nil
-
-    -- 第一个多光标的初始位置。每次发生改动时，live anchor
-    -- 会被提升为 undo anchor，用于 Esc 退出多光标后定位 u。
     local row, col = vim.pos.cursor(0):to_extmark()
-    b.mc_live_anchor = vim.api.nvim_buf_set_extmark(buf, undo_ns, row, col, {
-      right_gravity = false,
-    })
+    begin_session(buf, row, col)
   end
 
   if direction[buf] and direction[buf] ~= dir then
@@ -98,7 +149,12 @@ local function add_cursor_and_move(down, count)
         if b.mc_live_anchor then
           vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_live_anchor)
         end
+        if b.mc_origin_anchor then
+          vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_origin_anchor)
+        end
         b.mc_live_anchor = nil
+        b.mc_origin_anchor = nil
+        b.mc_origin_id = nil
         b.mc_first_cursor_id = nil
         break
       end
@@ -108,7 +164,8 @@ local function add_cursor_and_move(down, count)
     for i = 1, count do
       local id = add_cursor_here()
       if new_session and i == 1 then
-        vim.b.mc_first_cursor_id = id
+        vim.b[buf].mc_first_cursor_id = id
+        vim.b[buf].mc_origin_id = id
       end
       move_primary(down, 1)
     end
@@ -129,6 +186,20 @@ vim.api.nvim_create_autocmd("CmdAtom", {
     local b = vim.b[buf]
 
     if not ev.data.changed then
+      -- 第一个 cursor 还在时，同步会话起点 anchor，避免它移动后
+      -- 被编辑删除时 Esc 回到旧位置。
+      local origin_id = b.mc_origin_id
+      local origin = b.mc_origin_anchor
+      if origin_id and origin then
+        local origin_pos = vim.api.nvim_buf_get_extmark_by_id(buf, mc_ns, origin_id, {})
+        if origin_pos[1] then
+          vim.api.nvim_buf_set_extmark(buf, undo_ns, origin_pos[1], origin_pos[2], {
+            id = origin,
+            right_gravity = true,
+          })
+        end
+      end
+
       local live = b.mc_live_anchor
       if not live then
         return
@@ -136,7 +207,7 @@ vim.api.nvim_create_autocmd("CmdAtom", {
       if #vim.api.nvim_buf_get_extmarks(buf, mc_ns, 0, -1, { limit = 1 }) == 0 then
         return
       end
-      local pos = first_cursor_pos(buf)
+      local pos = current_first_cursor(buf)
       if pos then
         vim.api.nvim_buf_set_extmark(buf, undo_ns, pos[1], pos[2], {
           id = live,
@@ -156,19 +227,8 @@ vim.api.nvim_create_autocmd("CmdAtom", {
     b.mc_undo_anchor = live
     b.mc_live_anchor = nil
 
-    -- 为下一次改动重建 live anchor。如果第一个光标被整行改动
-    -- 删掉了（例如 dd），退回到现存最早的那个光标。
-    local pos = first_cursor_pos(buf)
-    if not pos then
-      local marks = vim.api.nvim_buf_get_extmarks(buf, mc_ns, 0, -1, {})
-      if #marks > 0 then
-        table.sort(marks, function(x, y)
-          return x[1] < y[1]
-        end)
-        b.mc_first_cursor_id = marks[1][1]
-        pos = { marks[1][2], marks[1][3] }
-      end
-    end
+    -- 为下一次改动重建 live anchor。
+    local pos = current_first_cursor(buf)
     if pos then
       b.mc_live_anchor = vim.api.nvim_buf_set_extmark(buf, undo_ns, pos[1], pos[2], {
         right_gravity = false,
@@ -193,13 +253,42 @@ local function first_placed_cursor()
   return { row = marks[1][2], col = marks[1][3] }
 end
 
+-- Esc 回到本次会话最初放置光标的位置。
+-- 优先用第一个 cursor 的 extmark（跟随文本和移动）；它被编辑
+-- 删除后，用 private origin anchor。
+---@param buf integer
+---@param b table
+---@return { [1]: integer, [2]: integer }|nil
+local function session_origin(buf, b)
+  if b.mc_origin_id then
+    local mark = vim.api.nvim_buf_get_extmark_by_id(buf, mc_ns, b.mc_origin_id, {})
+    if mark[1] then
+      return mark
+    end
+  end
+  if b.mc_origin_anchor then
+    local mark = vim.api.nvim_buf_get_extmark_by_id(buf, undo_ns, b.mc_origin_anchor, {})
+    if mark[1] then
+      return mark
+    end
+  end
+
+  local first = first_placed_cursor()
+  if first then
+    return { first.row, first.col }
+  end
+  return nil
+end
+
 vim.keymap.set("n", "<Esc>", function()
   local buf = vim.api.nvim_get_current_buf()
   local b = vim.b[buf]
-  local pos = first_placed_cursor()
+  local pos = has_multicursor() and session_origin(buf, b) or nil
 
   if pos then
-    local line = vim.api.nvim_buf_get_lines(buf, pos.row, pos.row + 1, false)[1] or ""
+    local row = math.min(pos[1], vim.api.nvim_buf_line_count(buf) - 1)
+    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+
     vim.api.nvim_buf_clear_namespace(buf, mc_ns, 0, -1)
     direction[buf] = nil
     vim.bo.follow = false
@@ -209,11 +298,17 @@ vim.keymap.set("n", "<Esc>", function()
       vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_live_anchor)
       b.mc_live_anchor = nil
     end
+    if b.mc_origin_anchor then
+      vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_origin_anchor)
+      b.mc_origin_anchor = nil
+    end
+    b.mc_origin_id = nil
     b.mc_first_cursor_id = nil
 
-    vim.api.nvim_win_set_cursor(0, { pos.row + 1, math.min(pos.col, #line) })
+    vim.api.nvim_win_set_cursor(0, { row + 1, math.min(pos[2], #line) })
     vim.cmd("normal! zv")
   else
+    direction[buf] = nil
     vim.bo.follow = false
 
     -- 改动（例如 dd）把多光标全删了；undo anchor 已经记录好。
@@ -221,6 +316,11 @@ vim.keymap.set("n", "<Esc>", function()
       vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_live_anchor)
       b.mc_live_anchor = nil
     end
+    if b.mc_origin_anchor then
+      vim.api.nvim_buf_del_extmark(buf, undo_ns, b.mc_origin_anchor)
+      b.mc_origin_anchor = nil
+    end
+    b.mc_origin_id = nil
     b.mc_first_cursor_id = nil
 
     vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "n", false)
@@ -234,6 +334,193 @@ end, { desc = "Add cursor and move down" })
 vim.keymap.set("n", "<M-C-k>", function()
   add_cursor_and_move(false, vim.v.count1)
 end, { desc = "Add cursor and move up" })
+
+local function get_line(row)
+  return vim.api.nvim_buf_get_lines(0, row, row + 1, false)[1] or ""
+end
+
+-- Vim regex 字面量：\V 下只有反斜杠需要转义。
+local function literal_pattern(text)
+  return "\\C\\V" .. vim.fn.escape(text, "\\")
+end
+
+-- 光标下的 token：
+-- - keyword 字符 → 整个词（带词内偏移）
+-- - 标点 → 单个字符
+-- - 空白 → nil
+local function token_at_cursor(line, col)
+  if col >= #line then
+    return nil
+  end
+  local ci = vim.fn.charidx(line, col)
+  if ci < 0 then
+    return nil
+  end
+
+  local function char_at(idx)
+    return vim.fn.strcharpart(line, idx, 1)
+  end
+
+  local ch = char_at(ci)
+  if ch == "" then
+    return nil
+  end
+
+  if vim.fn.match(ch, "\\k") >= 0 then
+    local n = vim.fn.strchars(line)
+    local s = ci
+    while s > 0 and vim.fn.match(char_at(s - 1), "\\k") >= 0 do
+      s = s - 1
+    end
+    local e = ci
+    while e + 1 < n and vim.fn.match(char_at(e + 1), "\\k") >= 0 do
+      e = e + 1
+    end
+    return {
+      text = vim.fn.strcharpart(line, s, e - s + 1),
+      start_byte = vim.fn.byteidx(line, s),
+      offset = ci - s,
+      whole_word = true,
+    }
+  end
+
+  if vim.fn.match(ch, "\\s") >= 0 then
+    return nil
+  end
+
+  return {
+    text = ch,
+    start_byte = vim.fn.byteidx(line, ci),
+    offset = 0,
+    whole_word = false,
+  }
+end
+
+-- Normal 模式：keyword 匹配整词；标点匹配单个字符。
+-- 在当前位置留一个多光标，主光标跳到下一个匹配。
+vim.keymap.set("n", "<C-n>", function()
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local row, col = cursor[1] - 1, cursor[2]
+  local line = get_line(row)
+  local token = token_at_cursor(line, col)
+  if not token then
+    return
+  end
+
+  local pattern
+  if token.whole_word then
+    pattern = "\\C\\V\\<" .. vim.fn.escape(token.text, "\\") .. "\\>"
+  else
+    pattern = literal_pattern(token.text)
+  end
+
+  local nxt = vim.fn.searchpos(pattern, "nw")
+  if nxt[1] == 0 then
+    return
+  end
+  local nrow, ncol = nxt[1] - 1, nxt[2] - 1
+  if nrow == row and ncol == token.start_byte then
+    return -- 只有当前这一个匹配
+  end
+
+  local target_col = ncol
+  if token.whole_word then
+    local nline = get_line(nrow)
+    local n_start_char = vim.fn.charidx(nline, ncol)
+    if n_start_char < 0 then
+      return
+    end
+    target_col = vim.fn.byteidx(nline, n_start_char + token.offset)
+  end
+
+  add_cursor_at(row, col)
+  vim.api.nvim_win_set_cursor(0, { nrow + 1, target_col })
+  vim.bo.follow = true
+end, { desc = "Add cursor and jump to next match" })
+
+-- Visual 模式：在选区起点留一个多光标，匹配选区文本，
+-- 主选区跳到下一个匹配。
+vim.keymap.set("x", "<C-n>", function()
+  local mode = vim.fn.mode()
+  if mode ~= "v" then
+    vim.notify("multicursor: only charwise Visual selection is supported", vim.log.levels.WARN)
+    return
+  end
+
+  local vpos = vim.fn.getpos("v")
+  local cpos = vim.fn.getcurpos()
+  local l1, c1, l2, c2 = vpos[2], vpos[3], cpos[2], cpos[3]
+  if l1 == 0 or l2 == 0 then
+    return
+  end
+  if l1 ~= l2 then
+    vim.notify("multicursor: selection must be single-line", vim.log.levels.WARN)
+    return
+  end
+
+  local row = l1 - 1
+  local line = get_line(row)
+  local anchor_col = c1 - 1
+  local cursor_col = c2 - 1
+  local forward = cursor_col >= anchor_col
+  local start_byte = math.min(anchor_col, cursor_col)
+  local end_byte = math.min(math.max(anchor_col, cursor_col), #line - 1)
+  if start_byte > end_byte then
+    return
+  end
+
+  local start_char = vim.fn.charidx(line, start_byte)
+  local end_char = vim.fn.charidx(line, end_byte)
+  if start_char < 0 or end_char < 0 then
+    return
+  end
+  local text = vim.fn.strcharpart(line, start_char, end_char - start_char + 1)
+  if text == "" then
+    return
+  end
+  local chars = vim.fn.strchars(text)
+
+  local pattern = literal_pattern(text)
+  local nxt = vim.fn.searchpos(pattern, "nw")
+  if nxt[1] == 0 then
+    return
+  end
+  local nrow, ncol = nxt[1] - 1, nxt[2] - 1
+  if nrow == row and ncol == start_byte then
+    return -- 只有当前这一个匹配
+  end
+
+  -- 保持方向：正向选区把 cursor 放在匹配左端，反向放在右端。
+  local nline = get_line(nrow)
+  local n_start_char = vim.fn.charidx(nline, ncol)
+  if n_start_char < 0 then
+    return
+  end
+  local target_col = forward and ncol or vim.fn.byteidx(nline, n_start_char + chars - 1)
+
+  add_cursor_at(row, forward and start_byte or end_byte)
+
+  local keys = "v"
+  if chars > 1 then
+    keys = keys .. (chars - 1) .. (forward and "l" or "h")
+  end
+
+  -- 一次性喂入 <Esc> + 移动 + 选区按键；这样退出/重新进入 visual
+  -- 发生在同一批输入里，不会在中间插入一次重绘。
+  local move = ("<Esc><Cmd>lua vim.api.nvim_win_set_cursor(0, {%d, %d})<CR>"):format(
+    nrow + 1,
+    target_col
+  )
+  vim.bo.follow = true
+
+  -- 防止 <Esc> 到重新进入 visual 之间出现一帧 normal 模式。
+  local lazyredraw = vim.o.lazyredraw
+  vim.o.lazyredraw = true
+  vim.api.nvim_feedkeys(vim.keycode(move) .. keys, "n", false)
+  vim.schedule(function()
+    vim.o.lazyredraw = lazyredraw
+  end)
+end, { desc = "Add cursor and jump to next selection match" })
 
 -- 多光标还在时：保持原生行为，u 回到当前（主）光标的改动处。
 -- 已用 Esc 清掉多光标时：u 回到第一个多光标的改动处。
