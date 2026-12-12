@@ -522,6 +522,103 @@ vim.keymap.set("x", "<C-n>", function()
   end)
 end, { desc = "Add cursor and jump to next selection match" })
 
+-- 在 [line1, line2] 范围内查找 Vim 正则 pattern 的所有匹配。
+-- matchbufline() 与 :g/ 使用同一套匹配语义，零宽匹配（^、$、\< 等）
+-- 只返回真实位置，不会因为从偏移处继续搜索而重复。
+-- 返回 { row, start_col, end_col }（0-based；end_col 为开区间）。
+---@param buf integer
+---@param line1 integer
+---@param line2 integer
+---@param pattern string
+---@return { [1]: integer, [2]: integer, [3]: integer }[]
+local function find_matches(buf, line1, line2, pattern)
+  local matches = {}
+  if pattern == "" then
+    return matches
+  end
+  for _, m in ipairs(vim.fn.matchbufline(buf, pattern, line1, line2)) do
+    matches[#matches + 1] = { m.lnum - 1, m.byteidx, m.byteidx + #m.text }
+  end
+  return matches
+end
+
+-- 高亮一个匹配。零宽匹配（start == end）用 inclusive 高亮一个字符，
+-- 保证 ^、$ 之类的预览也能看见。
+local function hl_match(buf, ns, row, start_col, end_col)
+  vim.hl.range(buf, ns, "Substitute", { row, start_col }, { row, end_col }, {
+    inclusive = end_col == start_col,
+  })
+end
+
+-- :MCursor 的实时预览：把范围内的匹配高亮成 Substitute。
+local function mcursor_preview(opts, preview_ns, preview_buf)
+  local pattern = opts.args
+  if pattern == "" then
+    return 0
+  end
+
+  local buf = vim.api.nvim_get_current_buf()
+  local ok, matches = pcall(find_matches, buf, opts.line1, opts.line2, pattern)
+  if not ok or #matches == 0 then
+    return 0
+  end
+
+  for _, m in ipairs(matches) do
+    hl_match(buf, preview_ns, m[1], m[2], m[3])
+  end
+
+  -- inccommand=split 时把范围内的行放进预览窗口，并在预览里高亮。
+  if preview_buf then
+    local lines = vim.api.nvim_buf_get_lines(buf, opts.line1 - 1, opts.line2, false)
+    vim.api.nvim_buf_set_lines(preview_buf, 0, -1, false, lines)
+    local offset = opts.line1 - 1
+    for _, m in ipairs(matches) do
+      hl_match(preview_buf, preview_ns, m[1] - offset, m[2], m[3])
+    end
+  end
+
+  return 2
+end
+
+-- :[range]MCursor {pattern}
+-- 在每个匹配的开头放一个多光标，主光标停在第一个匹配处，并开启 follow。
+vim.api.nvim_create_user_command("MCursor", function(opts)
+  local pattern = opts.args
+  if pattern == "" then
+    return
+  end
+
+  local buf = vim.api.nvim_get_current_buf()
+  local ok, matches = pcall(find_matches, buf, opts.line1, opts.line2, pattern)
+  if not ok then
+    vim.notify("MCursor: " .. tostring(matches), vim.log.levels.ERROR)
+    return
+  end
+  if #matches == 0 then
+    vim.notify("MCursor: no matches for " .. pattern, vim.log.levels.WARN)
+    return
+  end
+
+  -- 结束上一次多光标会话，重新开始。
+  vim.api.nvim_buf_clear_namespace(buf, mc_ns, 0, -1)
+  direction[buf] = nil
+  vim.bo.follow = false
+
+  -- 第一个匹配会通过 add_cursor_at 建立新会话并成为第一个多光标。
+  for _, m in ipairs(matches) do
+    add_cursor_at(m[1], m[2])
+  end
+
+  -- 主光标停在第一个匹配处。
+  vim.api.nvim_win_set_cursor(0, { matches[1][1] + 1, matches[1][2] })
+  vim.bo.follow = true
+end, {
+  nargs = 1,
+  range = "%",
+  desc = "Add a multicursor at every match of a pattern",
+  preview = mcursor_preview,
+})
+
 -- 多光标还在时：保持原生行为，u 回到当前（主）光标的改动处。
 -- 已用 Esc 清掉多光标时：u 回到第一个多光标的改动处。
 vim.keymap.set("n", "u", function()
