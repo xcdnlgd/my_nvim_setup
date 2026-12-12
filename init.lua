@@ -4,7 +4,7 @@ require("keymap")
 
 require("lazy_setup")
 require("autocmds")
-require("custcmds")
+require("align")
 require("multicursor")
 
 -- NOTE: replaced by vim.opt.exrc = true
