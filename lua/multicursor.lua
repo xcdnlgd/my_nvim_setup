@@ -645,3 +645,6 @@ vim.keymap.set("n", "u", function()
     vim.api.nvim_win_set_cursor(0, { mark[1] + 1, math.min(mark[2], #line) })
   end
 end, { desc = "Undo (first multicursor position)" })
+
+vim.keymap.set("n", "<leader>s", ":MCursor ", { desc = "Multicursor by pattern" })
+vim.keymap.set("x", "<leader>s", ":'<,'>MCursor ", { desc = "Multicursor in selection" })
