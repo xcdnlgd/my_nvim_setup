@@ -137,6 +137,54 @@ local function capture_visual()
   return { buf = buf, range = range }
 end
 
+-- 和插件 @this 的格式一致：
+--   path:L{line}:C{col}
+--   path:L{from_line}:C{from_col}-L{to_line}:C{to_col}
+---@param buf integer
+---@param range VisualRange|nil
+---@param cursor integer[]
+---@return string|nil
+local function format_location(buf, range, cursor)
+  local filepath = vim.api.nvim_buf_get_name(buf)
+  if filepath == "" then
+    return nil
+  end
+
+  local result = vim.fn.fnamemodify(filepath, ":p")
+  local cwd = vim.fn.getcwd()
+  local prefix = cwd:match("/$") and cwd or cwd .. "/"
+  if result:find(prefix, 1, true) == 1 then
+    result = result:sub(#prefix + 1)
+  end
+
+  ---@type integer[]
+  local from
+  ---@type integer[]|nil
+  local to
+  if range then
+    from = { range.from[1], range.from[2] + 1 }
+    to = { range.to[1], range.to[2] + 1 }
+    if range.kind == "line" then
+      from = { range.from[1] }
+      to = { range.to[1] }
+    end
+  else
+    from = { cursor[1], cursor[2] + 1 }
+  end
+
+  result = result .. ":L" .. from[1]
+  if from[2] then
+    result = result .. ":C" .. from[2]
+  end
+  if to then
+    result = result .. "-L" .. to[1]
+    if to[2] then
+      result = result .. ":C" .. to[2]
+    end
+  end
+  return result
+end
+
 -- 用 tmux send-keys 把文本作为普通按键发到 opencode pane。
 -- -l 表示按字面发送，不会把 "C-c" 之类解释成特殊键；不发回车。
 ---@param pane string
@@ -150,7 +198,8 @@ end
 
 ---@param pane string|nil
 ---@param visual { buf: integer, range: VisualRange }|nil
-local function ask_opencode(pane, visual)
+---@param location string|nil
+local function ask_opencode(pane, visual, location)
   vim.ui.input({ prompt = "Ask opencode: " }, function(input)
     if visual then
       -- 和插件 Context:resume() 一致：清掉占位高亮，取消时再恢复 Visual。
@@ -160,14 +209,26 @@ local function ask_opencode(pane, visual)
       end
     end
 
-    if input == nil or input == "" then
+    -- nil = 取消；空字符串 = 回车确认，仍然发送位置。
+    if input == nil then
+      return
+    end
+
+    local text
+    if location then
+      text = input == "" and location or (location .. ": " .. input)
+    else
+      text = input
+    end
+    if text == "" then
       return
     end
     if not pane then
       vim.notify("opencode: no tmux pane available", vim.log.levels.WARN)
       return
     end
-    send_to_opencode(pane, input)
+
+    send_to_opencode(pane, text)
   end)
 end
 
@@ -189,7 +250,10 @@ vim.keymap.set({ "n", "x" }, "<leader>a", function()
     -- resize 期间保持真实 Visual 选区；等 tmux 完成 resize 后再退出 Visual、
     -- 加 extmark 高亮并立即弹输入框（和插件顺序一致）。
     local visual = capture_visual()
-    ask_opencode(pane, visual)
+    local buf = visual and visual.buf or vim.api.nvim_get_current_buf()
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    local location = format_location(buf, visual and visual.range or nil, cursor)
+    ask_opencode(pane, visual, location)
   end
 
   if created then
