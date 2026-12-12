@@ -137,9 +137,20 @@ local function capture_visual()
   return { buf = buf, range = range }
 end
 
--- 占位：之后这里改成把 input 发给 opencode。
+-- 用 tmux send-keys 把文本作为普通按键发到 opencode pane。
+-- -l 表示按字面发送，不会把 "C-c" 之类解释成特殊键；不发回车。
+---@param pane string
+---@param text string
+local function send_to_opencode(pane, text)
+  vim.fn.system({ "tmux", "send-keys", "-t", pane, "-l", "--", text })
+  if vim.v.shell_error ~= 0 then
+    vim.notify("opencode: failed to send keys to pane " .. pane, vim.log.levels.ERROR)
+  end
+end
+
+---@param pane string|nil
 ---@param visual { buf: integer, range: VisualRange }|nil
-local function ask_opencode(visual)
+local function ask_opencode(pane, visual)
   vim.ui.input({ prompt = "Ask opencode: " }, function(input)
     if visual then
       -- 和插件 Context:resume() 一致：清掉占位高亮，取消时再恢复 Visual。
@@ -152,17 +163,22 @@ local function ask_opencode(visual)
     if input == nil or input == "" then
       return
     end
-    vim.notify(input)
+    if not pane then
+      vim.notify("opencode: no tmux pane available", vim.log.levels.WARN)
+      return
+    end
+    send_to_opencode(pane, input)
   end)
 end
 
 vim.keymap.set({ "n", "x" }, "<leader>a", function()
+  ---@type string|nil
+  local pane
   local created = false
 
   if vim.env.TMUX == nil or vim.env.TMUX == "" then
     vim.notify("opencode: not running inside tmux", vim.log.levels.WARN)
   else
-    local pane
     pane, created = ensure_opencode_pane(false)
     if created and pane and pane ~= "" then
       opencode_pane = pane
@@ -173,7 +189,7 @@ vim.keymap.set({ "n", "x" }, "<leader>a", function()
     -- resize 期间保持真实 Visual 选区；等 tmux 完成 resize 后再退出 Visual、
     -- 加 extmark 高亮并立即弹输入框（和插件顺序一致）。
     local visual = capture_visual()
-    ask_opencode(visual)
+    ask_opencode(pane, visual)
   end
 
   if created then
@@ -181,7 +197,7 @@ vim.keymap.set({ "n", "x" }, "<leader>a", function()
   else
     open()
   end
-end, { desc = "Ask opencode (placeholder)" })
+end, { desc = "Send to opencode" })
 
 vim.api.nvim_create_autocmd("VimLeavePre", {
   callback = function()
